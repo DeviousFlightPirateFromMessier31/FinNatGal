@@ -52,7 +52,6 @@ def value_matches(data: Any, val_query: str) -> bool:
 
 
 def get_record_summary(record: dict, index: int) -> str:
-    """Formats a short one-line summary for the ListView."""
     obj_id = record.get("objectId", index)
     title = record.get("title", {})
     name = ""
@@ -63,40 +62,43 @@ def get_record_summary(record: dict, index: int) -> str:
     return f"#{obj_id} — {name}"
 
 
-def populate_tree(node: TreeNode, data: Any) -> None:
-    """Recursively populates a single record's non-empty keys and values."""
+def build_record_tree(node: TreeNode, data: Any, parent_key: str = "") -> None:
+    """Populates the Tree and stores (filter_key, value) tuples on selectable leaf nodes."""
     if isinstance(data, dict):
         for key, value in data.items():
             if not has_content(value):
                 continue
             if isinstance(value, (dict, list)):
                 label = Text.assemble((str(key), "bold cyan"), (f" ({len(value)})", "dim"))
-                branch = node.add(label, data=value, expand=True)
-                populate_tree(branch, value)
+                branch = node.add(label, data=None)
+                build_record_tree(branch, value, parent_key=str(key))
             else:
                 label = Text.assemble((f"{key}: ", "bold green"), (repr(value), "white"))
-                node.add_leaf(label, data=value)
+                # Store (key, value) tuple so selecting this leaf can filter by it
+                node.add_leaf(label, data=(str(key), value))
+
     elif isinstance(data, list):
         for idx, item in enumerate(data):
             if not has_content(item):
                 continue
             if isinstance(item, (dict, list)):
                 label = Text(f"[{idx}]", style="bold yellow")
-                branch = node.add(label, data=item, expand=True)
-                populate_tree(branch, item)
+                branch = node.add(label, data=None)
+                build_record_tree(branch, item, parent_key=parent_key)
             else:
                 label = Text.assemble((f"[{idx}]: ", "bold yellow"), (repr(item), "white"))
-                node.add_leaf(label, data=item)
+                # For primitive lists (e.g. measurements: [0]), use the parent key name
+                filter_data = (parent_key, item) if parent_key else None
+                node.add_leaf(label, data=filter_data)
 
 
-class RecordItem(ListItem):
-    """A ListItem that holds a reference to its raw dictionary record."""
+class RecordListItem(ListItem):
     def __init__(self, record: dict, index: int) -> None:
         super().__init__(Label(get_record_summary(record, index)))
         self.record = record
 
 
-class MasterDetailApp(App):
+class MasterDetailExplorer(App):
     CSS = """
     Input {
         dock: top;
@@ -113,11 +115,18 @@ class MasterDetailApp(App):
     }
     ListView {
         width: 35%;
-        border-right: solid $primary;
+        border: tall $primary;
+    }
+    /* Keep the highlighted row visible even when Input or Tree has focus */
+    ListView > ListItem.--highlight {
+        background: $accent 35%;
+    }
+    ListView:focus > ListItem.--highlight {
+        background: $accent;
     }
     Tree {
         width: 65%;
-        padding: 0 1;
+        border: tall $secondary;
     }
     """
 
@@ -128,11 +137,14 @@ class MasterDetailApp(App):
 
     def compose(self) -> ComposeResult:
         yield Header()
-        yield Input(placeholder="Filter by key (e.g. 'exhibitions') or key:value (e.g. 'en: portrait')...")
+        yield Input(
+            id="search-input",
+            placeholder="Filter by key or key:value (or click any leaf in the tree to filter)...",
+        )
         yield Static("Loading dataset...", id="status")
         with Horizontal():
             yield ListView(id="record-list")
-            yield Tree("Select a record to inspect", id="record-tree")
+            yield Tree("No record selected", id="record-tree")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -143,16 +155,18 @@ class MasterDetailApp(App):
         with self.json_path.open("r", encoding="utf-8") as f:
             data = json.load(f)
             self.records = data if isinstance(data, list) else data.get("records", [])
-        self.call_from_thread(self.update_status, f"Loaded {len(self.records):,} records. Type above and press Enter.")
-
-    def update_status(self, text: str) -> None:
-        self.query_one("#status", Static).update(text)
+        self.call_from_thread(self.populate_list, self.records, initial=True)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        raw_query = event.value.strip()
-        if not raw_query or not self.records:
+        self.apply_filter(event.value.strip())
+
+    def apply_filter(self, raw_query: str) -> None:
+        if not self.records:
             return
-        self.update_status(f"Searching {len(self.records):,} records...")
+        if not raw_query:
+            self.populate_list(self.records, initial=True)
+            return
+        self.query_one("#status", Static).update(f"Searching {len(self.records):,} records...")
         self.run_search(raw_query)
 
     @work(thread=True, exclusive=True)
@@ -166,38 +180,56 @@ class MasterDetailApp(App):
             val_query = None
 
         matches = [r for r in self.records if record_matches(r, key_query, val_query)]
-        self.call_from_thread(self.update_list, matches, raw_query)
+        self.call_from_thread(self.populate_list, matches, query=raw_query)
 
-    def update_list(self, matches: list[dict], query: str) -> None:
+    async def populate_list(self, matches: list[dict], query: str = "", initial: bool = False) -> None:
         list_view = self.query_one("#record-list", ListView)
         tree = self.query_one("#record-tree", Tree)
-        
-        list_view.clear()
+        status = self.query_one("#status", Static)
+
+        await list_view.clear()
         tree.clear()
-        tree.root.label = "Select a record to inspect"
+        tree.root.label = "Select a record from the list"
 
         shown = matches[:MAX_LIST_RESULTS]
-        list_view.extend([RecordItem(record, idx) for idx, record in enumerate(shown)])
+        # Await extend() so items are mounted before setting index = 0
+        await list_view.extend([RecordListItem(rec, idx) for idx, rec in enumerate(shown)])
 
-        if len(matches) > MAX_LIST_RESULTS:
-            self.update_status(f"Found {len(matches):,} matches for '{query}' (showing first {MAX_LIST_RESULTS}).")
+        if initial:
+            status.update(f"Loaded {len(matches):,} records (showing first {len(shown)}). Type a filter or select a tree node.")
+        elif len(matches) > MAX_LIST_RESULTS:
+            status.update(f"Found {len(matches):,} matches for '{query}' (showing first {MAX_LIST_RESULTS}).")
         else:
-            self.update_status(f"Found {len(matches):,} matches for '{query}'.")
+            status.update(f"Found {len(matches):,} matches for '{query}'.")
+
+        if shown:
+            list_view.index = 0
+            self.display_record_in_tree(shown[0])
 
     def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
-        """Triggered automatically whenever the highlighted item in the ListView changes."""
-        if not isinstance(event.item, RecordItem):
-            return
+        if isinstance(event.item, RecordListItem):
+            self.display_record_in_tree(event.item.record)
 
-        record = event.item.record
+    def on_tree_node_selected(self, event: Tree.NodeSelected) -> None:
+        """When a leaf node is clicked or selected with Enter, use its key:value as the active filter."""
+        node_data = event.node.data
+        if isinstance(node_data, tuple) and len(node_data) == 2:
+            key, value = node_data
+            query = f"{key}: {value}"
+            search_input = self.query_one("#search-input", Input)
+            search_input.value = query
+            self.apply_filter(query)
+
+    def display_record_in_tree(self, record: dict) -> None:
         tree = self.query_one("#record-tree", Tree)
-        
         tree.clear()
         tree.root.label = get_record_summary(record, 0)
         tree.root.expand()
-        populate_tree(tree.root, record)
+        build_record_tree(tree.root, record)
 
 
 if __name__ == "__main__":
-    app = MasterDetailApp("artwork_data.json")
+    app = MasterDetailExplorer("artwork_data.json")
     app.run()
+
+    

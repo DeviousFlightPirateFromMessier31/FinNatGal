@@ -48,27 +48,37 @@ def has_content(data: Any) -> bool:
         return any(has_content(item) for item in data)
     return True
 
-def parse_query_terms(raw_query: str) -> list[tuple[str, str | None, str | None]]:
-    """Parses 'acquisitionYear >= 1950 & yearTo < 2000 & exhibitions' into (key, op, val) tuples."""
-    terms: list[tuple[str, str | None, str | None]] = []
+def parse_query_terms(raw_query: str) -> list[tuple[bool, str, str | None, str | None]]:
+    """Parses 'key >= 1950 & !exhibitions & !owner: Suomen valtio' into (negated, key, op, val)."""
+    terms: list[tuple[bool, str, str | None, str | None]] = []
     for part in raw_query.split("&"):
         part = part.strip()
         if not part:
             continue
+
+        is_negated = part.startswith("!")
+        if is_negated:
+            part = part[1:].strip()
+            if not part:
+                continue
+
         match = TERM_PATTERN.match(part)
         if match:
             key_q, op_str, val_q = match.groups()
-            terms.append((key_q.strip().lower(), op_str, val_q.strip().lower()))
+            terms.append((is_negated, key_q.strip().lower(), op_str, val_q.strip().lower()))
         else:
-            # Key-presence only (e.g., "exhibitions")
-            terms.append((part.lower(), None, None))
+            terms.append((is_negated, part.lower(), None, None))
     return terms
 
-
-def record_matches_all(data: Any, terms: list[tuple[str, str | None, str | None]]) -> bool:
-    """Returns True only if the record satisfies EVERY filter criterion."""
-    return all(record_matches_single(data, key_q, op_str, val_q) for key_q, op_str, val_q in terms)
-
+def record_matches_all(data: Any, terms: list[tuple[bool, str, str | None, str | None]]) -> bool:
+    """Returns True only if the record satisfies EVERY positive and negated criterion."""
+    for is_negated, key_q, op_str, val_q in terms:
+        matched = record_matches_single(data, key_q, op_str, val_q)
+        if is_negated and matched:
+            return False
+        if not is_negated and not matched:
+            return False
+    return True
 
 def record_matches_single(data: Any, key_query: str, op_str: str | None, val_query: str | None) -> bool:
     """Strictly matches exact keys and evaluates numeric or exact string comparisons."""
@@ -119,14 +129,29 @@ def value_matches(data: Any, op_str: str, val_query: str) -> bool:
     return False
 
 def get_record_summary(record: dict, index: int) -> str:
-    obj_id = record.get("objectId", index)
+    # 1. Extract Title (prefer English -> Finnish -> Swedish -> inventoryNumber)
     title = record.get("title", {})
     name = ""
     if isinstance(title, dict):
-        name = title.get("en") or title.get("fi") or title.get("sv") or ""
+        name = title.get("fi") or title.get("en") or title.get("sv") or ""
+    elif isinstance(title, str):
+        name = title
     if not name:
-        name = record.get("inventoryNumber", "Untitled")
-    return f"#{obj_id} — {name}"
+        name = record.get("inventoryNumber") or "Untitled"
+
+    # 2. Collect all unique non-empty familyName values in order
+    artists: list[str] = []
+    people = record.get("people")
+    if isinstance(people, list):
+        for person in people:
+            if isinstance(person, dict) and person.get("familyName"):
+                family_name = str(person["familyName"]).strip()
+                if family_name and family_name not in artists:
+                    artists.append(family_name)
+
+    if artists:
+        return f"{name} — {', '.join(artists)}"
+    return str(name)
 
 def build_record_tree(node: TreeNode, data: Any, theme_vars: dict[str, str], parent_key: str = "") -> None:
     """Populates the Tree using active Textual theme colors."""
@@ -403,6 +428,8 @@ class MasterDetailExplorer(App):
 
         if shown:
             def select_first() -> None:
+                # Reset index to None first so Textual always fires a fresh highlight state even for 1 item
+                list_view.index = None
                 list_view.index = 0
                 if not initial:
                     list_view.focus()
@@ -411,6 +438,11 @@ class MasterDetailExplorer(App):
             self.display_record_in_tree(shown[0])
 
     def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
+        if isinstance(event.item, RecordListItem):
+            self.display_record_in_tree(event.item.record)
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        """Ensures clicking or pressing Enter on a single-item list still selects and displays it."""
         if isinstance(event.item, RecordListItem):
             self.display_record_in_tree(event.item.record)
 

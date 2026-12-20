@@ -14,6 +14,23 @@ from textual.widgets import Header, Footer, Input, ListView, ListItem, Label, Tr
 from textual.widgets.tree import TreeNode
 from textual_image.widget import Image as TextualImage
 
+import operator
+import re
+
+OPS = {
+    ">=": operator.ge,
+    "<=": operator.le,
+    "!=": operator.ne,
+    ">": operator.gt,
+    "<": operator.lt,
+    "=": operator.eq,
+    ":": operator.eq,
+}
+
+# Matches: <key> <operator> <value>  OR  just <key>
+TERM_PATTERN = re.compile(r"^([a-zA-Z0-9_.-]+)\s*(>=|<=|!=|>|<|=|:)\s*(.+)$")
+
+
 MAX_LIST_RESULTS = 500
 BASE_GALLERY_URL = "https://kokoelma.kansallisgalleria.fi"
 
@@ -31,54 +48,75 @@ def has_content(data: Any) -> bool:
         return any(has_content(item) for item in data)
     return True
 
-
-def parse_query_terms(raw_query: str) -> list[tuple[str, str | None]]:
-    """Parses 'key1: val1 & key2 & key3: val3' into a list of (key, val_or_none) pairs."""
-    terms: list[tuple[str, str | None]] = []
+def parse_query_terms(raw_query: str) -> list[tuple[str, str | None, str | None]]:
+    """Parses 'acquisitionYear >= 1950 & yearTo < 2000 & exhibitions' into (key, op, val) tuples."""
+    terms: list[tuple[str, str | None, str | None]] = []
     for part in raw_query.split("&"):
         part = part.strip()
         if not part:
             continue
-        if ":" in part:
-            k, v = part.split(":", 1)
-            key_q = k.strip().lower()
-            val_q = v.strip().lower() or None
-            if key_q:
-                terms.append((key_q, val_q))
+        match = TERM_PATTERN.match(part)
+        if match:
+            key_q, op_str, val_q = match.groups()
+            terms.append((key_q.strip().lower(), op_str, val_q.strip().lower()))
         else:
-            terms.append((part.lower(), None))
+            # Key-presence only (e.g., "exhibitions")
+            terms.append((part.lower(), None, None))
     return terms
 
 
-def record_matches_all(data: Any, terms: list[tuple[str, str | None]]) -> bool:
-    """Returns True only if the record matches EVERY (key, val) filter criterion."""
-    return all(record_matches_single(data, key_q, val_q) for key_q, val_q in terms)
+def record_matches_all(data: Any, terms: list[tuple[str, str | None, str | None]]) -> bool:
+    """Returns True only if the record satisfies EVERY filter criterion."""
+    return all(record_matches_single(data, key_q, op_str, val_q) for key_q, op_str, val_q in terms)
 
 
-def record_matches_single(data: Any, key_query: str, val_query: str | None) -> bool:
-    """Recursively checks if a record has a non-empty matching key (and optional value)."""
+def record_matches_single(data: Any, key_query: str, op_str: str | None, val_query: str | None) -> bool:
+    """Strictly matches exact keys and evaluates numeric or exact string comparisons."""
     if isinstance(data, dict):
         for k, v in data.items():
             if not has_content(v):
                 continue
-            if key_query in k.lower():
-                if val_query is None or value_matches(v, val_query):
+            if k.lower() == key_query:
+                if op_str is None or val_query is None:
                     return True
-            if isinstance(v, (dict, list)) and record_matches_single(v, key_query, val_query):
+                if value_matches(v, op_str, val_query):
+                    return True
+            if isinstance(v, (dict, list)) and record_matches_single(v, key_query, op_str, val_query):
                 return True
     elif isinstance(data, list):
         for item in data:
-            if record_matches_single(item, key_query, val_query):
+            if record_matches_single(item, key_query, op_str, val_query):
                 return True
     return False
 
-def value_matches(data: Any, val_query: str) -> bool:
-    if isinstance(data, dict):
-        return any(value_matches(v, val_query) for v in data.values())
-    if isinstance(data, list):
-        return any(value_matches(item, val_query) for item in data)
-    return val_query in str(data).lower()
 
+def normalize_str(val: Any) -> str:
+    """Collapses repeated spaces/newlines and lowercases for reliable exact matching."""
+    return " ".join(str(val).split()).lower()
+
+def value_matches(data: Any, op_str: str, val_query: str) -> bool:
+    """Evaluates numeric comparison (<, >, <=, >=) or exact equality (:, =, !=)."""
+    if isinstance(data, dict):
+        return any(value_matches(v, op_str, val_query) for v in data.values())
+    if isinstance(data, list):
+        return any(value_matches(item, op_str, val_query) for item in data)
+
+    op_func = OPS[op_str]
+
+    if not isinstance(data, bool):
+        try:
+            record_num = float(data)
+            query_num = float(val_query)
+            return op_func(record_num, query_num)
+        except (ValueError, TypeError):
+            pass
+
+    if op_str in (":", "=", "!="):
+        # Strip surrounding quotes if the user or tree click wrapped the value in quotes
+        clean_query = normalize_str(val_query.strip("\"'"))
+        return op_func(normalize_str(data), clean_query)
+
+    return False
 
 def get_record_summary(record: dict, index: int) -> str:
     obj_id = record.get("objectId", index)
@@ -90,20 +128,23 @@ def get_record_summary(record: dict, index: int) -> str:
         name = record.get("inventoryNumber", "Untitled")
     return f"#{obj_id} — {name}"
 
+def build_record_tree(node: TreeNode, data: Any, theme_vars: dict[str, str], parent_key: str = "") -> None:
+    """Populates the Tree using active Textual theme colors."""
+    branch_color = theme_vars.get("primary", "bold")
+    key_color = theme_vars.get("secondary", "bold")
+    index_color = theme_vars.get("accent", "bold")
+    val_color = theme_vars.get("foreground", "default")
 
-def build_record_tree(node: TreeNode, data: Any, parent_key: str = "") -> None:
-    """Populates the Tree and stores (filter_key, value) ONLY on leaf nodes."""
     if isinstance(data, dict):
         for key, value in data.items():
             if not has_content(value):
                 continue
             if isinstance(value, (dict, list)):
-                label = Text.assemble((str(key), "bold cyan"), (f" ({len(value)})", "dim"))
-                # Keep data=None on branches so expanding them never triggers a search
+                label = Text.assemble((str(key), f"bold {branch_color}"), (f" ({len(value)})", "dim"))
                 branch = node.add(label, data=None)
-                build_record_tree(branch, value, parent_key=str(key))
+                build_record_tree(branch, value, theme_vars, parent_key=str(key))
             else:
-                label = Text.assemble((f"{key}: ", "bold green"), (repr(value), "white"))
+                label = Text.assemble((f"{key}: ", f"bold {key_color}"), (repr(value), val_color))
                 node.add_leaf(label, data=(str(key), value))
 
     elif isinstance(data, list):
@@ -111,11 +152,11 @@ def build_record_tree(node: TreeNode, data: Any, parent_key: str = "") -> None:
             if not has_content(item):
                 continue
             if isinstance(item, (dict, list)):
-                label = Text(f"[{idx}]", style="bold yellow")
+                label = Text(f"[{idx}]", style=f"bold {index_color}")
                 branch = node.add(label, data=None)
-                build_record_tree(branch, item, parent_key=parent_key)
+                build_record_tree(branch, item, theme_vars, parent_key=parent_key)
             else:
-                label = Text.assemble((f"[{idx}]: ", "bold yellow"), (repr(item), "white"))
+                label = Text.assemble((f"[{idx}]: ", f"bold {index_color}"), (repr(item), val_color))
                 filter_data = (parent_key, item) if parent_key else None
                 node.add_leaf(label, data=filter_data)
 
@@ -159,6 +200,41 @@ def extract_media_pairs(record: dict) -> list[tuple[str, str]]:
 
     return pairs
 
+def extract_all_media_urls(record: dict) -> list[tuple[str, str]]:
+    """Returns a list of (250px_thumb_url, 2000px_full_url) pairs for every photo in the record."""
+    multimedia = record.get("multimedia")
+    results: list[tuple[str, str]] = []
+
+    if isinstance(multimedia, list) and multimedia:
+        ordered = sorted(
+            multimedia,
+            key=lambda m: 0 if isinstance(m, dict) and str(m.get("isRiaDisplayImage")).lower() == "true" else 1,
+        )
+        for item in ordered:
+            paths = find_media_paths(item)
+            if not paths:
+                continue
+            thumb_path = next((p for p in paths if "/250/" in p), paths[0])
+            full_path = next((p for p in paths if "/2000/" in p), thumb_path)
+            results.append((_to_full_url(thumb_path, "250"), _to_full_url(full_path, "2000")))
+
+    if not results:
+        seen: set[str] = set()
+        for p in find_media_paths(record):
+            thumb = _to_full_url(p, "250")
+            if thumb not in seen:
+                seen.add(thumb)
+                results.append((thumb, _to_full_url(p, "2000")))
+
+    return results
+
+def _to_full_url(path: str, target_size: str) -> str:
+    if "/250/" in path and target_size != "250":
+        path = path.replace("/250/", f"/{target_size}/")
+    if path.startswith("http"):
+        return path
+    return f"{BASE_GALLERY_URL}/{path.lstrip('/')}"
+
 
 def find_media_paths(data: Any) -> list[str]:
     """Recursively collects all 'media-assets/...' strings anywhere inside a record."""
@@ -187,6 +263,7 @@ class MasterDetailExplorer(App):
         ("n", "next_image", "Next Image"),
         ("p", "prev_image", "Prev Image"),
         ("c", "clear_filters", "Clear Filters"),
+        ("t", "cycle_theme", "Cycle Theme"),
     ]
 
     CSS = """
@@ -253,6 +330,22 @@ class MasterDetailExplorer(App):
 
     def on_mount(self) -> None:
         self.load_data()
+
+    def action_cycle_theme(self) -> None:
+        """Cycles through all built-in Textual themes."""
+        themes = list(self.available_themes.keys())
+        if not themes:
+            return
+        current_idx = themes.index(self.theme) if self.theme in themes else 0
+        next_theme = themes[(current_idx + 1) % len(themes)]
+        self.theme = next_theme
+        self.query_one("#status", Static).update(f"Theme: {next_theme}")
+
+    def watch_theme(self, new_theme: str) -> None:
+        """Re-renders the active tree so node text colors match the new theme."""
+        list_view = self.query_one("#record-list", ListView)
+        if isinstance(list_view.highlighted_child, RecordListItem):
+            self.display_record_in_tree(list_view.highlighted_child.record)
 
     @work(thread=True)
     def load_data(self) -> None:
@@ -326,9 +419,9 @@ class MasterDetailExplorer(App):
         tree.clear()
         tree.root.label = get_record_summary(record, 0)
         tree.root.expand()
-        build_record_tree(tree.root, record)
+        build_record_tree(tree.root, record, self.theme_variables)
 
-        # Load all available images for this record and reset to index 0
+        # Match the attribute and method names used by action_next_image, action_prev_image, and action_open_in_browser
         self.media_pairs = extract_media_pairs(record)
         self.media_index = 0
         self.update_current_image()
@@ -360,7 +453,6 @@ class MasterDetailExplorer(App):
         self.media_index = (self.media_index - 1) % len(self.media_pairs)
         self.update_current_image()
 
-
     def on_tree_node_selected(self, event: Tree.NodeSelected) -> None:
         """Appends the selected key:value pair to the active '&'-separated filters."""
         if event.node.allow_expand:
@@ -374,11 +466,14 @@ class MasterDetailExplorer(App):
         if not key or val is None:
             return
 
-        new_term = f"{key}: {val}"
+        val_str = " ".join(str(val).split())
+        if "&" in val_str:
+            val_str = f'"{val_str}"'
+
+        new_term = f"{key}: {val_str}"
         search_input = self.query_one(Input)
         existing_parts = [p.strip() for p in search_input.value.split("&") if p.strip()]
 
-        # Avoid adding the exact same filter twice
         if not any(p.lower() == new_term.lower() for p in existing_parts):
             existing_parts.append(new_term)
 

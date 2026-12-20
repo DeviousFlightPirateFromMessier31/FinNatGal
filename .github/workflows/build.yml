@@ -1,0 +1,85 @@
+name: Build & Release PirateReader
+
+on:
+  push:
+    tags:
+      - 'v*'          # Triggers release creation when you push a tag like v1.0.0
+  workflow_dispatch:
+
+# Grants the workflow permission to create releases and upload assets
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x64
+            asset-name: FNGDE-Linux-x64.tar.gz
+          - os: windows-latest
+            arch: x64
+            asset-name: FNGDE-Windows-x64-64bit.zip
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.14 (${{ matrix.arch }})
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          architecture: ${{ matrix.arch}}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Build with Nuitka
+        uses: Nuitka/Nuitka-Action@main
+        with:
+          nuitka-version: main
+          script-name: aibuild.py
+          mode: standalone
+          output-dir: build
+          #include-data-files: feeds.txt=feeds.txt
+
+      # Package Linux as .tar.gz to keep executable (+x) permissions intact
+      - name: Package Linux archive
+        if: runner.os == 'Linux'
+        run: tar -czvf ${{ matrix.asset-name }} -C build .
+
+      # Package Windows as .zip
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path build\* -DestinationPath ${{ matrix.asset-name }}
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset-name }}
+          path: ${{ matrix.asset-name }}
+
+  release:
+    needs: build  # Waits until both Linux and Windows builds finish
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release & Attach Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist-assets/*

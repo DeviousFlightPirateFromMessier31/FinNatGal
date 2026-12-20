@@ -9,7 +9,7 @@ from PIL import Image
 from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal
+from textual.containers import Horizontal, Vertical
 from textual.widgets import Header, Footer, Input, ListView, ListItem, Label, Tree, Static
 from textual.widgets.tree import TreeNode
 from textual_image.widget import Image as TextualImage
@@ -98,18 +98,27 @@ def build_record_tree(node: TreeNode, data: Any, parent_key: str = "") -> None:
                 node.add_leaf(label, data=filter_data)
 
 
-def extract_media_url(record: dict) -> str | None:
-    """Finds a media-assets path anywhere in the record (preferring 250px thumbnails)."""
-    # Search multimedia first, then fall back to scanning the whole record
+def extract_media_url(record: dict, preferred_size: str = "250") -> str | None:
+    """Finds a media-assets path in the record, preferring `preferred_size` (e.g. '250' or '2000')."""
     paths = find_media_paths(record.get("multimedia")) or find_media_paths(record)
     if not paths:
         return None
 
-    # Prefer a 250px thumbnail for fast terminal rendering if multiple sizes exist
-    chosen = next((p for p in paths if "/250/" in p), paths[0])
+    # 1. Check if the JSON explicitly lists the requested size (e.g. '/2000/')
+    chosen = next((p for p in paths if f"/{preferred_size}/" in p), None)
+
+    # 2. Otherwise take the first available path and swap its size segment (e.g. /250/ -> /2000/)
+    if not chosen:
+        base_path = paths[0]
+        if "/250/" in base_path and preferred_size != "250":
+            chosen = base_path.replace("/250/", f"/{preferred_size}/")
+        else:
+            chosen = base_path
+
     if chosen.startswith("http"):
         return chosen
     return f"{BASE_GALLERY_URL}/{chosen.lstrip('/')}"
+
 
 def find_media_paths(data: Any) -> list[str]:
     """Recursively collects all 'media-assets/...' strings anywhere inside a record."""
@@ -165,12 +174,19 @@ class MasterDetailExplorer(App):
         width: 45%;
         border: tall $secondary;
     }
-    #artwork-preview {
+    #preview-pane {
         width: 25%;
         height: 100%;
         border: tall $accent;
         padding: 1;
+        align: center middle;
     }
+    #artwork-preview {
+        width: 100%;
+        height: auto;
+        max-height: 100%;
+    }
+
     """
 
     def __init__(self, json_path: str):
@@ -183,10 +199,13 @@ class MasterDetailExplorer(App):
         yield Header()
         yield Input(placeholder="Filter by key or key:value — or select any tree node to filter...")
         yield Static("Loading dataset...", id="status")
+
         with Horizontal():
             yield ListView(id="record-list")
             yield Tree("No record selected", id="record-tree")
-            yield TextualImage(id="artwork-preview")
+            with Vertical(id="preview-pane"):
+                yield TextualImage(id="artwork-preview")
+
         yield Footer()
 
     def on_mount(self) -> None:
@@ -269,10 +288,13 @@ class MasterDetailExplorer(App):
         tree.root.expand()
         build_record_tree(tree.root, record)
 
-        self.current_image_url = extract_media_url(record)
+        # Store the 2000px URL for browser viewing, and fetch the 250px thumbnail for the terminal
+        self.current_image_url = extract_media_url(record, preferred_size="2000")
+        thumb_url = extract_media_url(record, preferred_size="250")
+
         preview = self.query_one("#artwork-preview", TextualImage)
-        if self.current_image_url:
-            self.fetch_preview_image(self.current_image_url)
+        if thumb_url:
+            self.fetch_preview_image(thumb_url)
         else:
             preview.image = None
 
@@ -309,17 +331,16 @@ class MasterDetailExplorer(App):
                 f"Image load failed ({url}): {e}",
             )
 
-
-
     def _apply_image(self, pil_image: Image.Image | None) -> None:
         self.query_one("#artwork-preview", TextualImage).image = pil_image
     
     def action_open_in_browser(self) -> None:
         if not self.current_image_url:
-           self.query_one("#status", Static).update("No image URL found for the selected record.")
-           return
+            self.query_one("#status", Static).update("No image URL found for the selected record.")
+            return
         webbrowser.open(self.current_image_url)
-        self.query_one("#status", Static).update(f"Opened: {self.current_image_url}")
+        self.query_one("#status", Static).update(f"Opened 2000px image: {self.current_image_url}")
+
     
 if __name__ == "__main__":
     app = MasterDetailExplorer("artwork_data.json")

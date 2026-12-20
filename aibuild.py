@@ -32,7 +32,30 @@ def has_content(data: Any) -> bool:
     return True
 
 
-def record_matches(data: Any, key_query: str, val_query: str | None) -> bool:
+def parse_query_terms(raw_query: str) -> list[tuple[str, str | None]]:
+    """Parses 'key1: val1 & key2 & key3: val3' into a list of (key, val_or_none) pairs."""
+    terms: list[tuple[str, str | None]] = []
+    for part in raw_query.split("&"):
+        part = part.strip()
+        if not part:
+            continue
+        if ":" in part:
+            k, v = part.split(":", 1)
+            key_q = k.strip().lower()
+            val_q = v.strip().lower() or None
+            if key_q:
+                terms.append((key_q, val_q))
+        else:
+            terms.append((part.lower(), None))
+    return terms
+
+
+def record_matches_all(data: Any, terms: list[tuple[str, str | None]]) -> bool:
+    """Returns True only if the record matches EVERY (key, val) filter criterion."""
+    return all(record_matches_single(data, key_q, val_q) for key_q, val_q in terms)
+
+
+def record_matches_single(data: Any, key_query: str, val_query: str | None) -> bool:
     """Recursively checks if a record has a non-empty matching key (and optional value)."""
     if isinstance(data, dict):
         for k, v in data.items():
@@ -41,14 +64,13 @@ def record_matches(data: Any, key_query: str, val_query: str | None) -> bool:
             if key_query in k.lower():
                 if val_query is None or value_matches(v, val_query):
                     return True
-            if isinstance(v, (dict, list)) and record_matches(v, key_query, val_query):
+            if isinstance(v, (dict, list)) and record_matches_single(v, key_query, val_query):
                 return True
     elif isinstance(data, list):
         for item in data:
-            if record_matches(item, key_query, val_query):
+            if record_matches_single(item, key_query, val_query):
                 return True
     return False
-
 
 def value_matches(data: Any, val_query: str) -> bool:
     if isinstance(data, dict):
@@ -162,8 +184,9 @@ class RecordListItem(ListItem):
 class MasterDetailExplorer(App):
     BINDINGS = [
         ("o", "open_in_browser", "Open 2000px in Browser"),
-        ("]", "next_image", "Next Image"),
-        ("[", "prev_image", "Prev Image"),
+        ("n", "next_image", "Next Image"),
+        ("p", "prev_image", "Prev Image"),
+        ("c", "clear_filters", "Clear Filters"),
     ]
 
     CSS = """
@@ -258,15 +281,12 @@ class MasterDetailExplorer(App):
 
     @work(thread=True, exclusive=True)
     def run_search(self, raw_query: str) -> None:
-        if ":" in raw_query:
-            key_part, val_part = raw_query.split(":", 1)
-            key_query = key_part.strip().lower()
-            val_query = val_part.strip().lower() or None
-        else:
-            key_query = raw_query.lower()
-            val_query = None
+        terms = parse_query_terms(raw_query)
+        if not terms:
+            self.call_from_thread(self.populate_list, self.records, initial=True)
+            return
 
-        matches = [r for r in self.records if record_matches(r, key_query, val_query)]
+        matches = [r for r in self.records if record_matches_all(r, terms)]
         self.call_from_thread(self.populate_list, matches, query=raw_query)
 
     def populate_list(self, matches: list[dict], query: str = "", initial: bool = False) -> None:
@@ -342,7 +362,7 @@ class MasterDetailExplorer(App):
 
 
     def on_tree_node_selected(self, event: Tree.NodeSelected) -> None:
-        # Ignore expandable branches; only filter when a leaf key:value is selected
+        """Appends the selected key:value pair to the active '&'-separated filters."""
         if event.node.allow_expand:
             return
 
@@ -354,11 +374,17 @@ class MasterDetailExplorer(App):
         if not key or val is None:
             return
 
-        query = f"{key}: {val}"
+        new_term = f"{key}: {val}"
         search_input = self.query_one(Input)
-        search_input.value = query
-        self.trigger_filter(query)
+        existing_parts = [p.strip() for p in search_input.value.split("&") if p.strip()]
 
+        # Avoid adding the exact same filter twice
+        if not any(p.lower() == new_term.lower() for p in existing_parts):
+            existing_parts.append(new_term)
+
+        combined_query = " & ".join(existing_parts)
+        search_input.value = combined_query
+        self.trigger_filter(combined_query)
 
     @work(thread=True, exclusive=True)
     def fetch_preview_image(self, url: str) -> None:
@@ -373,6 +399,12 @@ class MasterDetailExplorer(App):
                 self.query_one("#status", Static).update,
                 f"Image load failed ({url}): {e}",
             )
+
+    def action_clear_filters(self) -> None:
+        """Clears all active search filters and restores the full dataset."""
+        search_input = self.query_one(Input)
+        search_input.value = ""
+        self.populate_list(self.records, initial=True)
 
     def _apply_image(self, pil_image: Image.Image | None) -> None:
         self.query_one("#artwork-preview", TextualImage).image = pil_image

@@ -1,14 +1,21 @@
+from io import BytesIO
 import json
 from pathlib import Path
 from typing import Any
+import webbrowser
+
+import httpx
+from PIL import Image
 from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal
 from textual.widgets import Header, Footer, Input, ListView, ListItem, Label, Tree, Static
 from textual.widgets.tree import TreeNode
+from textual_image.widget import Image as TextualImage
 
 MAX_LIST_RESULTS = 500
+BASE_GALLERY_URL = "https://kokoelma.kansallisgalleria.fi"
 
 
 def is_empty(value: Any) -> bool:
@@ -63,18 +70,18 @@ def get_record_summary(record: dict, index: int) -> str:
 
 
 def build_record_tree(node: TreeNode, data: Any, parent_key: str = "") -> None:
-    """Populates the Tree and stores (filter_key, value) tuples on selectable leaf nodes."""
+    """Populates the Tree and stores (filter_key, value) ONLY on leaf nodes."""
     if isinstance(data, dict):
         for key, value in data.items():
             if not has_content(value):
                 continue
             if isinstance(value, (dict, list)):
                 label = Text.assemble((str(key), "bold cyan"), (f" ({len(value)})", "dim"))
+                # Keep data=None on branches so expanding them never triggers a search
                 branch = node.add(label, data=None)
                 build_record_tree(branch, value, parent_key=str(key))
             else:
                 label = Text.assemble((f"{key}: ", "bold green"), (repr(value), "white"))
-                # Store (key, value) tuple so selecting this leaf can filter by it
                 node.add_leaf(label, data=(str(key), value))
 
     elif isinstance(data, list):
@@ -87,9 +94,36 @@ def build_record_tree(node: TreeNode, data: Any, parent_key: str = "") -> None:
                 build_record_tree(branch, item, parent_key=parent_key)
             else:
                 label = Text.assemble((f"[{idx}]: ", "bold yellow"), (repr(item), "white"))
-                # For primitive lists (e.g. measurements: [0]), use the parent key name
                 filter_data = (parent_key, item) if parent_key else None
                 node.add_leaf(label, data=filter_data)
+
+
+def extract_media_url(record: dict) -> str | None:
+    """Finds a media-assets path anywhere in the record (preferring 250px thumbnails)."""
+    # Search multimedia first, then fall back to scanning the whole record
+    paths = find_media_paths(record.get("multimedia")) or find_media_paths(record)
+    if not paths:
+        return None
+
+    # Prefer a 250px thumbnail for fast terminal rendering if multiple sizes exist
+    chosen = next((p for p in paths if "/250/" in p), paths[0])
+    if chosen.startswith("http"):
+        return chosen
+    return f"{BASE_GALLERY_URL}/{chosen.lstrip('/')}"
+
+def find_media_paths(data: Any) -> list[str]:
+    """Recursively collects all 'media-assets/...' strings anywhere inside a record."""
+    paths: list[str] = []
+    if isinstance(data, str) and "media-assets/" in data:
+        paths.append(data)
+    elif isinstance(data, dict):
+        for v in data.values():
+            paths.extend(find_media_paths(v))
+    elif isinstance(data, list):
+        for item in data:
+            paths.extend(find_media_paths(item))
+    return paths
+
 
 
 class RecordListItem(ListItem):
@@ -99,6 +133,10 @@ class RecordListItem(ListItem):
 
 
 class MasterDetailExplorer(App):
+    BINDINGS = [
+        ("o", "open_in_browser", "Open Image in Browser"),
+    ]
+
     CSS = """
     Input {
         dock: top;
@@ -114,10 +152,9 @@ class MasterDetailExplorer(App):
         height: 1fr;
     }
     ListView {
-        width: 35%;
+        width: 30%;
         border: tall $primary;
     }
-    /* Keep the highlighted row visible even when Input or Tree has focus */
     ListView > ListItem.--highlight {
         background: $accent 35%;
     }
@@ -125,8 +162,14 @@ class MasterDetailExplorer(App):
         background: $accent;
     }
     Tree {
-        width: 65%;
+        width: 45%;
         border: tall $secondary;
+    }
+    #artwork-preview {
+        width: 25%;
+        height: 100%;
+        border: tall $accent;
+        padding: 1;
     }
     """
 
@@ -134,17 +177,16 @@ class MasterDetailExplorer(App):
         super().__init__()
         self.json_path = Path(json_path)
         self.records: list[dict] = []
+        self.current_image_url: str | None = None
 
     def compose(self) -> ComposeResult:
         yield Header()
-        yield Input(
-            id="search-input",
-            placeholder="Filter by key or key:value (or click any leaf in the tree to filter)...",
-        )
+        yield Input(placeholder="Filter by key or key:value — or select any tree node to filter...")
         yield Static("Loading dataset...", id="status")
         with Horizontal():
             yield ListView(id="record-list")
             yield Tree("No record selected", id="record-tree")
+            yield TextualImage(id="artwork-preview")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -152,21 +194,27 @@ class MasterDetailExplorer(App):
 
     @work(thread=True)
     def load_data(self) -> None:
-        with self.json_path.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-            self.records = data if isinstance(data, list) else data.get("records", [])
-        self.call_from_thread(self.populate_list, self.records, initial=True)
+        try:
+            with self.json_path.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+                self.records = data if isinstance(data, list) else data.get("records", [])
+            self.call_from_thread(self.populate_list, self.records, initial=True)
+        except Exception as e:
+            self.call_from_thread(
+                self.query_one("#status", Static).update,
+                f"Error loading {self.json_path}: {e}",
+            )
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        self.apply_filter(event.value.strip())
+        self.trigger_filter(event.value.strip())
 
-    def apply_filter(self, raw_query: str) -> None:
+    def trigger_filter(self, raw_query: str) -> None:
         if not self.records:
             return
         if not raw_query:
             self.populate_list(self.records, initial=True)
             return
-        self.query_one("#status", Static).update(f"Searching {len(self.records):,} records...")
+        self.query_one("#status", Static).update(f"Searching {len(self.records):,} records for '{raw_query}'...")
         self.run_search(raw_query)
 
     @work(thread=True, exclusive=True)
@@ -182,18 +230,17 @@ class MasterDetailExplorer(App):
         matches = [r for r in self.records if record_matches(r, key_query, val_query)]
         self.call_from_thread(self.populate_list, matches, query=raw_query)
 
-    async def populate_list(self, matches: list[dict], query: str = "", initial: bool = False) -> None:
+    def populate_list(self, matches: list[dict], query: str = "", initial: bool = False) -> None:
         list_view = self.query_one("#record-list", ListView)
         tree = self.query_one("#record-tree", Tree)
         status = self.query_one("#status", Static)
 
-        await list_view.clear()
+        list_view.clear()
         tree.clear()
         tree.root.label = "Select a record from the list"
 
         shown = matches[:MAX_LIST_RESULTS]
-        # Await extend() so items are mounted before setting index = 0
-        await list_view.extend([RecordListItem(rec, idx) for idx, rec in enumerate(shown)])
+        list_view.extend([RecordListItem(rec, idx) for idx, rec in enumerate(shown)])
 
         if initial:
             status.update(f"Loaded {len(matches):,} records (showing first {len(shown)}). Type a filter or select a tree node.")
@@ -203,22 +250,17 @@ class MasterDetailExplorer(App):
             status.update(f"Found {len(matches):,} matches for '{query}'.")
 
         if shown:
-            list_view.index = 0
+            def select_first() -> None:
+                list_view.index = 0
+                if not initial:
+                    list_view.focus()
+
+            self.call_after_refresh(select_first)
             self.display_record_in_tree(shown[0])
 
     def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
         if isinstance(event.item, RecordListItem):
             self.display_record_in_tree(event.item.record)
-
-    def on_tree_node_selected(self, event: Tree.NodeSelected) -> None:
-        """When a leaf node is clicked or selected with Enter, use its key:value as the active filter."""
-        node_data = event.node.data
-        if isinstance(node_data, tuple) and len(node_data) == 2:
-            key, value = node_data
-            query = f"{key}: {value}"
-            search_input = self.query_one("#search-input", Input)
-            search_input.value = query
-            self.apply_filter(query)
 
     def display_record_in_tree(self, record: dict) -> None:
         tree = self.query_one("#record-tree", Tree)
@@ -227,9 +269,58 @@ class MasterDetailExplorer(App):
         tree.root.expand()
         build_record_tree(tree.root, record)
 
+        self.current_image_url = extract_media_url(record)
+        preview = self.query_one("#artwork-preview", TextualImage)
+        if self.current_image_url:
+            self.fetch_preview_image(self.current_image_url)
+        else:
+            preview.image = None
 
+    def on_tree_node_selected(self, event: Tree.NodeSelected) -> None:
+        # Ignore expandable branches; only filter when a leaf key:value is selected
+        if event.node.allow_expand:
+            return
+
+        node_data = event.node.data
+        if not isinstance(node_data, tuple) or len(node_data) != 2:
+            return
+
+        key, val = node_data
+        if not key or val is None:
+            return
+
+        query = f"{key}: {val}"
+        search_input = self.query_one(Input)
+        search_input.value = query
+        self.trigger_filter(query)
+
+
+    @work(thread=True, exclusive=True)
+    def fetch_preview_image(self, url: str) -> None:
+        try:
+            response = httpx.get(url, follow_redirects=True, timeout=10.0)
+            response.raise_for_status()
+            pil_image = Image.open(BytesIO(response.content))
+            self.call_from_thread(self._apply_image, pil_image)
+        except Exception as e:
+            self.call_from_thread(self._apply_image, None)
+            self.call_from_thread(
+                self.query_one("#status", Static).update,
+                f"Image load failed ({url}): {e}",
+            )
+
+
+
+    def _apply_image(self, pil_image: Image.Image | None) -> None:
+        self.query_one("#artwork-preview", TextualImage).image = pil_image
+    
+    def action_open_in_browser(self) -> None:
+        if not self.current_image_url:
+           self.query_one("#status", Static).update("No image URL found for the selected record.")
+           return
+        webbrowser.open(self.current_image_url)
+        self.query_one("#status", Static).update(f"Opened: {self.current_image_url}")
+    
 if __name__ == "__main__":
     app = MasterDetailExplorer("artwork_data.json")
     app.run()
-
-    
